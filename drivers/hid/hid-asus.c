@@ -100,6 +100,7 @@ MODULE_DESCRIPTION("Asus HID Keyboard and TouchPad");
 #define QUIRK_ROG_ALLY_XPAD		BIT(13)
 #define QUIRK_HID_FN_LOCK		BIT(14)
 #define QUIRK_FILTER_CAMERA_COMPANION	BIT(15)
+#define QUIRK_VIVOBOOK_S15_KEYBOARD	BIT(16)
 
 #define I2C_KEYBOARD_QUIRKS			(QUIRK_FIX_NOTEBOOK_REPORT | \
 						 QUIRK_NO_INIT_REPORTS | \
@@ -169,6 +170,8 @@ struct asus_drvdata {
 	bool battery_in_query;
 	unsigned long battery_next_query;
 	struct asus_hid_listener listener;
+	struct led_classdev kbd_led;
+	bool kbd_led_registered;
 	bool fn_lock;
 };
 
@@ -631,11 +634,19 @@ static int asus_kbd_get_functions(struct hid_device *hdev,
 				  unsigned char *kbd_func,
 				  u8 report_id)
 {
-	const u8 buf[] = { report_id, 0x05, 0x20, 0x31, 0x00, 0x08 };
+	struct asus_drvdata *drvdata = hid_get_drvdata(hdev);
+	const u8 buf[FEATURE_KBD_REPORT_SIZE] = {
+		report_id, 0x05, 0x20, 0x31, 0x00, 0x08
+	};
+	size_t report_size = 6;
 	u8 *readbuf;
 	int ret;
 
-	ret = asus_kbd_set_report(hdev, buf, sizeof(buf));
+	/* The Vivobook S 15 keyboard ignores a request that is not full size */
+	if (drvdata->quirks & QUIRK_VIVOBOOK_S15_KEYBOARD)
+		report_size = sizeof(buf);
+
+	ret = asus_kbd_set_report(hdev, buf, report_size);
 	if (ret < 0) {
 		hid_err(hdev, "Asus failed to send configuration command: %d\n", ret);
 		return ret;
@@ -654,6 +665,7 @@ static int asus_kbd_get_functions(struct hid_device *hdev,
 		return ret;
 	}
 
+	hid_dbg(hdev, "Keyboard functions: %*ph\n", 16, readbuf);
 	*kbd_func = readbuf[6];
 
 	kfree(readbuf);
@@ -690,7 +702,7 @@ static void asus_kbd_set_fn_lock(struct hid_device *hdev, bool enabled)
 		hid_err(hdev, "Asus failed to set fn lock: %d\n", ret);
 }
 
-static void asus_kbd_set_brightness(struct hid_device *hdev, u8 brightness)
+static int asus_kbd_set_brightness(struct hid_device *hdev, u8 brightness)
 {
 	const u8 buf[FEATURE_KBD_REPORT_SIZE] = {
 		FEATURE_KBD_REPORT_ID, 0xba, 0xc5, 0xc4, brightness
@@ -700,6 +712,8 @@ static void asus_kbd_set_brightness(struct hid_device *hdev, u8 brightness)
 	ret = asus_kbd_set_report(hdev, buf, sizeof(buf));
 	if (ret < 0)
 		hid_err(hdev, "Asus failed to set keyboard backlight: %d\n", ret);
+
+	return ret < 0 ? ret : 0;
 }
 
 static void asus_kbd_wmi_fan(struct hid_device *hdev, struct hid_raw_event_data *data)
@@ -963,6 +977,75 @@ static bool asus_has_report_id(struct hid_device *hdev, u16 report_id)
 	return false;
 }
 
+static int asus_kbd_led_set(struct led_classdev *led_cdev,
+			    enum led_brightness brightness)
+{
+	struct asus_drvdata *drvdata = container_of(led_cdev, struct asus_drvdata,
+						    kbd_led);
+
+	/* Keep the backlight as it is when the driver is unbound */
+	if (led_cdev->flags & LED_UNREGISTERING)
+		return 0;
+
+	return asus_kbd_set_brightness(drvdata->hdev, brightness);
+}
+
+/*
+ * After power-on the Vivobook S 15 keyboard accepts brightness reports but
+ * ignores them until it gets this command.
+ */
+static int asus_kbd_enable_backlight_control(struct hid_device *hdev)
+{
+	const u8 buf[FEATURE_KBD_REPORT_SIZE] = {
+		FEATURE_KBD_REPORT_ID, 0xd0, 0x8f, 0x01
+	};
+	int ret;
+
+	ret = asus_kbd_set_report(hdev, buf, sizeof(buf));
+	if (ret < 0)
+		hid_err(hdev, "Asus failed to enable backlight control: %d\n", ret);
+
+	return ret < 0 ? ret : 0;
+}
+
+/*
+ * The Vivobook S 15 has no asus-wmi on arm64, so register its LED here when
+ * no listener is available. The LED core turns the backlight off on suspend
+ * and restores it on resume.
+ */
+static int asus_kbd_register_own_led(struct hid_device *hdev)
+{
+	struct asus_drvdata *drvdata = hid_get_drvdata(hdev);
+	int ret;
+
+	ret = asus_kbd_enable_backlight_control(hdev);
+	if (ret)
+		return ret;
+
+	drvdata->kbd_led.name = "asus::kbd_backlight";
+	drvdata->kbd_led.max_brightness = ASUS_EV_MAX_BRIGHTNESS;
+	drvdata->kbd_led.brightness_set_blocking = asus_kbd_led_set;
+	drvdata->kbd_led.flags = LED_CORE_SUSPENDRESUME;
+
+	ret = led_classdev_register(&hdev->dev, &drvdata->kbd_led);
+	if (ret) {
+		hid_err(hdev, "Unable to register kbd backlight LED: %d\n", ret);
+		return ret;
+	}
+
+	drvdata->kbd_led_registered = true;
+	return 0;
+}
+
+static void asus_kbd_unregister_leds(struct asus_drvdata *drvdata)
+{
+	if (drvdata->listener.brightness_set)
+		asus_hid_unregister_listener(&drvdata->listener);
+
+	if (drvdata->kbd_led_registered)
+		led_classdev_unregister(&drvdata->kbd_led);
+}
+
 static int asus_kbd_register_leds(struct hid_device *hdev)
 {
 	struct asus_drvdata *drvdata = hid_get_drvdata(hdev);
@@ -996,8 +1079,12 @@ static int asus_kbd_register_leds(struct hid_device *hdev)
 	drvdata->listener.brightness_set = asus_kbd_backlight_set;
 	ret = asus_hid_register_listener(&drvdata->listener);
 	if (ret < 0) {
-		hid_err(hdev, "Unable to register kbd brightness listener: %d\n", ret);
 		drvdata->listener.brightness_set = NULL;
+		if (ret == -ENODEV &&
+		    (drvdata->quirks & QUIRK_VIVOBOOK_S15_KEYBOARD))
+			return asus_kbd_register_own_led(hdev);
+
+		hid_err(hdev, "Unable to register kbd brightness listener: %d\n", ret);
 	}
 
 	return ret;
@@ -1403,6 +1490,13 @@ static int __maybe_unused asus_reset_resume(struct hid_device *hdev)
 {
 	struct asus_drvdata *drvdata = hid_get_drvdata(hdev);
 
+	/*
+	 * The keyboard may have lost power. The LED core restores the level
+	 * after this, a failure here is not fatal.
+	 */
+	if (drvdata->kbd_led_registered)
+		asus_kbd_enable_backlight_control(hdev);
+
 	if (drvdata->tp)
 		return asus_start_multitouch(hdev);
 
@@ -1562,9 +1656,7 @@ static int asus_probe(struct hid_device *hdev, const struct hid_device_id *id)
 
 	return 0;
 err_stop_hw:
-	if (drvdata->listener.brightness_set)
-		asus_hid_unregister_listener(&drvdata->listener);
-
+	asus_kbd_unregister_leds(drvdata);
 	asus_worker_stop(drvdata->worker);
 	hid_hw_stop(hdev);
 	return ret;
@@ -1574,9 +1666,7 @@ static void asus_remove(struct hid_device *hdev)
 {
 	struct asus_drvdata *drvdata = hid_get_drvdata(hdev);
 
-	if (drvdata->listener.brightness_set)
-		asus_hid_unregister_listener(&drvdata->listener);
-
+	asus_kbd_unregister_leds(drvdata);
 	asus_worker_stop(drvdata->worker);
 	hid_hw_stop(hdev);
 }
@@ -1699,6 +1789,9 @@ static const struct hid_device_id asus_devices[] = {
 	{ HID_I2C_DEVICE(USB_VENDOR_ID_ASUSTEK,
 		USB_DEVICE_ID_ASUSTEK_I2C_ZENBOOK_KEYBOARD),
 	  I2C_KEYBOARD_QUIRKS | QUIRK_FILTER_CAMERA_COMPANION },
+	{ HID_I2C_DEVICE(USB_VENDOR_ID_ASUSTEK,
+		USB_DEVICE_ID_ASUSTEK_I2C_VIVOBOOK_S15_KEYBOARD),
+	  QUIRK_USE_KBD_BACKLIGHT | QUIRK_VIVOBOOK_S15_KEYBOARD },
 	{ HID_I2C_DEVICE(USB_VENDOR_ID_ASUSTEK,
 		USB_DEVICE_ID_ASUSTEK_I2C_TOUCHPAD), I2C_TOUCHPAD_QUIRKS },
 	{ HID_USB_DEVICE(USB_VENDOR_ID_ASUSTEK,
